@@ -1,81 +1,93 @@
-import base64
-import io
-import uuid
+
 from contextlib import asynccontextmanager
 
-import torch
 from fastapi import FastAPI, HTTPException
-from PIL import Image
-from torchvision import transforms
 
-from app.inference import DefectClassifier
 from app.schemas import (
-    PredictionRequest, 
-    PredictionResult, 
-    PredictionLabel, 
-    InvalidInputError, 
+    PredictionRequest,
+    PredictionResult,
+    InvalidInputError,
     ModelInferenceError
 )
+from app.service import QualityInspectionService
+from app.logger import get_json_logger
 
 
-classifier = None
+logger = get_json_logger("visual_inspector")
+inspection_service = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global classifier
-    classifier = DefectClassifier(model_version="1.0.0")
+    global inspection_service
+
+    inspection_service = QualityInspectionService()
+    logger.info("Service started")
+
     yield
-    classifier = None
+
+    inspection_service = None
+    logger.info("Service stopped")
+
 
 app = FastAPI(
-    title="Visual Quality Inspection API", 
-    version="1.0.0", 
+    title="Visual Quality Inspection API",
+    version="1.0.0",
+    description="API для визуального контроля качества продукции",
     lifespan=lifespan
 )
 
 
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406], 
-        std=[0.229, 0.224, 0.225]
-    )
-])
-
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_version": "1.0.0"}
+    return {
+        "status": "ok",
+        "model_version": inspection_service.model.model_version
+    }
+
 
 @app.post("/predict", response_model=PredictionResult)
 def predict(req: PredictionRequest):
     try:
-       
-        try:
-            image_data = base64.b64decode(req.image_base64)
-            image = Image.open(io.BytesIO(image_data)).convert("RGB")
-        except Exception:
-            raise InvalidInputError("Не удалось декодировать изображение из base64")
+        result = inspection_service.process(req)
 
-       
-        tensor = transform(image).unsqueeze(0) # добавляем batch dimension
-
-        label_str, confidence = classifier.predict(tensor)
-        
-     
-        return PredictionResult(
-            request_id=str(uuid.uuid4()),
-            item_id=req.item_id,
-            prediction=PredictionLabel(label_str),
-            confidence=confidence,
-            model_version=classifier.model_version,
-            manual_review_required=(confidence < 0.7), # логика: если уверенность низкая, нужен человек
-            defect_mask_url=None
+        logger.info(
+            "prediction",
+            extra={
+                "extra_data": {
+                    "trace_id": result.trace_id,
+                    "request_id": result.request_id,
+                    "item_id": result.item_id,
+                    "prediction": result.prediction.value,
+                    "confidence": result.confidence,
+                    "source": result.source
+                }
+            }
         )
 
+        return result
+
     except InvalidInputError as e:
+        logger.warning(
+            "invalid_input",
+            extra={
+                "extra_data": {
+                    "item_id": req.item_id
+                }
+            }
+        )
         raise HTTPException(status_code=422, detail=str(e))
+
     except ModelInferenceError as e:
+        logger.error("model_inference_error")
         raise HTTPException(status_code=500, detail=str(e))
+
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Внутренняя ошибка сервера: {str(e)}")
+        logger.error(
+            "internal_error",
+            extra={"extra_data": {"error": str(e)}}
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Внутренняя ошибка сервера"
+        )

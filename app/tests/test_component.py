@@ -40,9 +40,15 @@ def test_invalid_base64_raises_error(service):
     with pytest.raises(InvalidInputError):
         service.process(req)
 
-def test_model_failure_raises_error(service):
+
+def test_model_failure_uses_fallback(service):
     img_b64 = generate_test_image_base64()
     req = PredictionRequest(item_id="ITEM_004", image_base64=img_b64, camera_id="CAM_1")
+
     with patch.object(service.model, 'predict', side_effect=ModelInferenceError("GPU OOM")):
-        with pytest.raises(ModelInferenceError):
-            service.process(req)
+        result = service.process(req)
+
+        assert result.source == "fallback_rule"
+        assert result.confidence == 0.5
+        assert result.manual_review_required is True
+
