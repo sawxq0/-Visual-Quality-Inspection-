@@ -1,6 +1,6 @@
 
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional
 
 
@@ -16,6 +16,7 @@ class PredictionRequest(BaseModel):
 
 
 class PredictionResult(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     request_id: str = Field(..., description="Уникальный ID запроса")
     trace_id: str = Field(..., description="Сквозной идентификатор запроса")
     item_id: str

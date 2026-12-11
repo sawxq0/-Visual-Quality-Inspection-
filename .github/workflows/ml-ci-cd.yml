@@ -28,7 +28,7 @@ jobs:
 
       - name: Run tests
         run: |
-          python -m pytest app/tests/ -v
+          python -m pytest app/tests/ tests/test_limiter.py -v
 
   docker:
     runs-on: ubuntu-latest

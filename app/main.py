@@ -1,7 +1,8 @@
 
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends, Security
 
 from app.schemas import (
     PredictionRequest,
@@ -10,46 +11,93 @@ from app.schemas import (
     ModelInferenceError
 )
 from app.service import QualityInspectionService
+from app.security import Client, require_predict
+from app.limiter import MemoryRateLimiter
 from app.logger import get_json_logger
 
 
 logger = get_json_logger("visual_inspector")
-inspection_service = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global inspection_service
+    app.state.inspection_service = None
+    app.state.limiter = MemoryRateLimiter(
+        limit=60,
+        window_seconds=60
+    )
 
-    inspection_service = QualityInspectionService()
-    logger.info("Service started")
+    try:
+        app.state.inspection_service = QualityInspectionService()
+        logger.info("Service started")
+    except Exception:
+        logger.exception("Service initialization failed")
 
     yield
 
-    inspection_service = None
+    app.state.inspection_service = None
     logger.info("Service stopped")
 
 
 app = FastAPI(
     title="Visual Quality Inspection API",
-    version="1.0.0",
+    version="2.0.0",
     description="API для визуального контроля качества продукции",
     lifespan=lifespan
 )
 
 
+def get_service():
+    service = app.state.inspection_service
+
+    if service is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Сервис модели временно недоступен"
+        )
+
+    return service
+
+
+def admitted_client(
+    client: Client = Security(require_predict)
+):
+    app.state.limiter.check(client.client_id)
+    return client
+
+
 @app.get("/health")
 def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def readiness():
+    service = app.state.inspection_service
+
+    if service is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Модель не готова к обработке запросов"
+        )
+
     return {
-        "status": "ok",
-        "model_version": inspection_service.model.model_version
+        "status": "ready",
+        "model_version": service.model.model_version
     }
 
 
-@app.post("/predict", response_model=PredictionResult)
-def predict(req: PredictionRequest):
+@app.post(
+    "/api/v1/predict",
+    response_model=PredictionResult
+)
+def predict(
+    req: PredictionRequest,
+    client: Client = Depends(admitted_client),
+    service: QualityInspectionService = Depends(get_service)
+):
     try:
-        result = inspection_service.process(req)
+        result = service.process(req)
 
         logger.info(
             "prediction",
@@ -59,7 +107,6 @@ def predict(req: PredictionRequest):
                     "request_id": result.request_id,
                     "item_id": result.item_id,
                     "prediction": result.prediction.value,
-                    "confidence": result.confidence,
                     "source": result.source
                 }
             }
@@ -68,25 +115,16 @@ def predict(req: PredictionRequest):
         return result
 
     except InvalidInputError as e:
-        logger.warning(
-            "invalid_input",
-            extra={
-                "extra_data": {
-                    "item_id": req.item_id
-                }
-            }
-        )
         raise HTTPException(status_code=422, detail=str(e))
 
     except ModelInferenceError as e:
-        logger.error("model_inference_error")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=503, detail=str(e))
 
-    except Exception as e:
-        logger.error(
-            "internal_error",
-            extra={"extra_data": {"error": str(e)}}
-        )
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Prediction failed")
         raise HTTPException(
             status_code=500,
             detail="Внутренняя ошибка сервера"
